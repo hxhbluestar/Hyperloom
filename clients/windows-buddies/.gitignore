@@ -1,0 +1,4 @@
+vendor/*.whl
+server-path.txt
+sessions/
+__pycache__/
