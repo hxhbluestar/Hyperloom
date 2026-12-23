@@ -163,7 +163,7 @@ def _discovered_packages() -> list[str]:
             if not path.is_dir() or "__pycache__" in path.parts:
                 continue
             if any(child.suffix == ".py" for child in path.iterdir() if child.is_file()):
-                names.append(str(path.relative_to(_REPO_ROOT / root)).replace("/", "."))
+                names.append(".".join(path.relative_to(_REPO_ROOT / root).parts))
     return names
 
 
@@ -206,7 +206,7 @@ def _declared_asset_paths() -> set[str]:
         below = Path(*package.split("."))
         for pattern in patterns:
             declared.update(
-                str(below / match.relative_to(folder))
+                (below / match.relative_to(folder)).as_posix()
                 for match in folder.glob(pattern)
                 if ships(match.relative_to(folder), pattern)
             )
@@ -214,7 +214,9 @@ def _declared_asset_paths() -> set[str]:
     for sources in cfg["data-files"].values():
         for source in sources:
             declared.update(
-                str(Path(source).relative_to(root)) for root in _asset_roots() if Path(source).is_relative_to(root)
+                Path(source).relative_to(root).as_posix()
+                for root in _asset_roots()
+                if Path(source).is_relative_to(root)
             )
     return declared
 
@@ -239,7 +241,7 @@ def _tracked_package_assets() -> list[str]:
         relative = next(Path(entry).relative_to(root) for root in roots if Path(entry).is_relative_to(root))
         if relative.suffix == ".py" or _TEST_DIR_NAMES.intersection(relative.parts):
             continue
-        assets.append(str(relative))
+        assets.append(relative.as_posix())
     return assets
 
 
