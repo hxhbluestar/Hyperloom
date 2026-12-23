@@ -89,7 +89,8 @@ class HostTests(unittest.TestCase):
     def test_start_and_cleanup_after_exception(self):
         with (
             patch.object(host, "_server", return_value=self.exe),
-            patch.dict(os.environ, {"LLAMA_ARG_HOST": "0.0.0.0", "LLAMA_ARG_PORT": "1234"}),
+            # Restoring os.environ in place drops empty Git config values on Windows.
+            patch.object(os, "environ", {**os.environ, "LLAMA_ARG_HOST": "0.0.0.0", "LLAMA_ARG_PORT": "1234"}),
         ):
             with self.assertRaisesRegex(ValueError, "cancel"):
                 with self.fixture() as url:

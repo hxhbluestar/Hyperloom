@@ -119,7 +119,8 @@ def _check_declared_package_data_is_present(cfg: dict, names: list[str]) -> list
                 errors.append(f"{package}: '{pattern}' matches no file on disk (dead declaration)")
                 continue
             for match in matches:
-                arcname = str(match.relative_to(place))
+                # Wheel members always use forward slashes, including on Windows.
+                arcname = match.relative_to(place).as_posix()
                 if arcname not in present:
                     errors.append(f"{package}: declared '{arcname}' is missing from the wheel")
     return errors

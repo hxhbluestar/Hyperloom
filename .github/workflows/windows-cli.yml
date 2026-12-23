@@ -27,3 +27,4 @@ jobs:
         run: >-
           python -m pytest -q hyperloom/program/hyperloom/cli/tests/test_main.py
           hyperloom/program/hyperloom/windows/tests
+          scripts/tests/test_check_wheel_contents.py scripts/tests/test_packaging_lint.py
