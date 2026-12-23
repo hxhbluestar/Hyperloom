@@ -1,0 +1,379 @@
+# SPDX-FileCopyrightText: 2026 Hyperloom contributors
+# SPDX-License-Identifier: MIT
+
+"""Read-only Windows inventory and a private, parent-bound llama-server."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import closing, contextmanager
+
+LOOPBACK = "127.0.0.1"
+UNKNOWN = "unknown"
+MISSING = "missing"
+_DRIVE_REMOTE = 4
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_PE_HEADER_BYTES = 64
+_TCP_TABLE_RETRIES = 4
+
+if os.name == "nt":
+    import _winapi
+    import msvcrt
+    import winreg
+    from ctypes.wintypes import DWORD, HANDLE, WORD
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = HANDLE
+    kernel.OpenProcess.restype = HANDLE
+    tcp_table = ct.WinDLL("iphlpapi").GetExtendedTcpTable
+
+    class _Limits(ct.Structure):
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, including IO_COUNTERS
+        _fields_ = [
+            ("times", ct.c_int64 * 2),
+            ("flags", DWORD),
+            ("working_set", ct.c_size_t * 2),
+            ("active", DWORD),
+            ("affinity", ct.c_size_t),
+            ("priority", DWORD),
+            ("scheduling", DWORD),
+            ("io", ct.c_uint64 * 6),
+            ("process_memory_limit", ct.c_size_t),
+            ("job_memory_limit", ct.c_size_t),
+            ("peak_process_memory", ct.c_size_t),
+            ("peak_job_memory", ct.c_size_t),
+        ]
+
+    class _Startup(ct.Structure):
+        # STARTUPINFOEXW
+        _fields_ = [
+            ("cb", DWORD),
+            ("reserved", HANDLE * 3),
+            ("window", DWORD * 7),
+            ("flags", DWORD),
+            ("show", WORD),
+            ("size", WORD),
+            ("data", HANDLE),
+            ("stdin", HANDLE),
+            ("stdout", HANDLE),
+            ("stderr", HANDLE),
+            ("attrs", HANDLE),
+        ]
+
+    class _Process(ct.Structure):
+        _fields_ = [("handle", HANDLE), ("thread", HANDLE), ("pid", DWORD), ("tid", DWORD)]
+
+
+def _windows():
+    if os.name != "nt":
+        raise RuntimeError("This runner requires native Windows.")
+
+
+def _adapter(path: str) -> dict[str, str] | None:
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path.lstrip("\\").split("\\", 2)[-1]) as card:
+            return {
+                "name": winreg.QueryValueEx(card, "DriverDesc")[0],
+                "driver": winreg.QueryValueEx(card, "DriverVersion")[0],
+            }
+    except OSError:
+        return None
+
+
+def probe() -> dict:
+    _windows()
+    cpu = ""
+    gpus = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    except OSError:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\VIDEO") as key:
+            for i in range(winreg.QueryInfoKey(key)[1]):
+                name, path, _ = winreg.EnumValue(key, i)
+                if not re.fullmatch(r"\\Device\\Video\d+", name, re.I) or not isinstance(path, str):
+                    continue
+                gpu = _adapter(path)
+                if gpu and gpu not in gpus:
+                    gpus.append(gpu)
+    except OSError:
+        pass
+    memory = (ct.c_uint64 * 8)(64)  # MEMORYSTATUSEX: length + load, then seven DWORDLONGs
+    valid = kernel.GlobalMemoryStatusEx(ct.byref(memory))
+    family = re.search(r"\bMAX\s*\+\s*(?:PRO\s*)?(395|495)\b", cpu, re.I)
+    return {
+        "cpu": cpu,
+        "gpus": gpus,
+        "model_family": family[1] if family else UNKNOWN,
+        "available_bytes": memory[2] if valid else None,
+        "total_bytes": memory[1] if valid else None,
+        "os": platform.platform(),
+    }
+
+
+def _server(path: Path) -> Path:
+    if path.name.lower() != "llama-server.exe" or path.drive.startswith("\\\\"):
+        raise RuntimeError("Expected a local llama-server.exe.")
+    try:
+        path = path.resolve(strict=True)
+        if (
+            path.name.lower() != "llama-server.exe"
+            or path.drive.startswith("\\\\")
+            or not path.is_file()
+            or kernel.GetDriveTypeW(path.anchor) == _DRIVE_REMOTE
+        ):
+            raise RuntimeError("Expected a local llama-server.exe.")
+        with path.open("rb") as stream:
+            head = stream.read(_PE_HEADER_BYTES)
+            if len(head) == _PE_HEADER_BYTES and head[:2] == b"MZ":
+                stream.seek(struct.unpack_from("<I", head, 60)[0])
+                if stream.read(6) == b"PE\0\0\x64\x86":
+                    return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise RuntimeError(f"Missing or invalid x64 llama-server.exe: {path}")
+
+
+def find_server(value: str | None) -> Path:
+    """Use only a server the operator named explicitly."""
+    _windows()
+    if not value or not Path(value).is_absolute():
+        raise ValueError("Set --server to a trusted absolute path to llama-server.exe.")
+    return _server(Path(value))
+
+
+def _env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("LLAMA_ARG_", "LLAMA_API_KEY", "GGML_BACKEND_PATH"))
+        and not k.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
+    }
+
+
+def _check(success):
+    if not success:
+        raise ct.WinError(ct.get_last_error())
+    return success
+
+
+def _started(handle):
+    created, exited, kernel_time, user_time = ct.c_uint64(), ct.c_uint64(), ct.c_uint64(), ct.c_uint64()
+    _check(
+        kernel.GetProcessTimes(
+            HANDLE(handle), ct.byref(created), ct.byref(exited), ct.byref(kernel_time), ct.byref(user_time)
+        )
+    )
+    return created.value
+
+
+def owner_identity():
+    """A PID alone can point to an unrelated process after a restart."""
+    _windows()
+    return {"pid": os.getpid(), "created_at_100ns": _started(_winapi.GetCurrentProcess())}
+
+
+def owner_state(pid, created):
+    """Never signal a process while inspecting an on-disk session."""
+    _windows()
+    if type(pid) is not int or not 0 < pid < 2**32:
+        return MISSING
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x101000, False, DWORD(pid))
+    if not handle:
+        return MISSING if ct.get_last_error() == 87 else UNKNOWN
+    try:
+        if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_TIMEOUT:
+            return MISSING
+        if created is None:
+            return UNKNOWN
+        return "running" if _started(handle) == created else MISSING
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _spawn(exe: Path, args: list[str], output, job: int):
+    # Attach atomically at creation. The server never runs outside its job.
+    size = ct.c_size_t()
+    kernel.InitializeProcThreadAttributeList(None, 2, 0, ct.byref(size))
+    buf = ct.create_string_buffer(size.value)
+    _check(kernel.InitializeProcThreadAttributeList(buf, 2, 0, ct.byref(size)))
+    try:
+        with open(os.devnull, "rb") as stdin:
+            handles = (HANDLE * 2)(msvcrt.get_osfhandle(stdin.fileno()), msvcrt.get_osfhandle(output.fileno()))
+            jobs = (HANDLE * 1)(job)
+            for attr, data in [(0x20002, handles), (0x2000D, jobs)]:  # HANDLE_LIST, JOB_LIST
+                _check(kernel.UpdateProcThreadAttribute(buf, 0, attr, data, ct.sizeof(data), None, None))
+            si = _Startup(
+                cb=ct.sizeof(_Startup),
+                flags=subprocess.STARTF_USESTDHANDLES,
+                stdin=handles[0],
+                stdout=handles[1],
+                stderr=handles[1],
+                attrs=ct.addressof(buf),
+            )
+            pi = _Process()
+            cmd = ct.create_unicode_buffer(subprocess.list2cmdline([str(exe), *args]))
+            env = ct.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(_env().items())))
+            flags = subprocess.CREATE_NO_WINDOW | 0x80000 | 0x400  # EXTENDED_STARTUPINFO_PRESENT, UNICODE_ENVIRONMENT
+            try:
+                for h in handles:
+                    os.set_handle_inheritable(h, True)
+                _check(
+                    kernel.CreateProcessW(
+                        str(exe), cmd, None, None, True, flags, env, str(exe.parent), ct.byref(si), ct.byref(pi)
+                    )
+                )
+            finally:
+                for h in handles:
+                    os.set_handle_inheritable(h, False)
+            _winapi.CloseHandle(pi.thread)
+            return pi
+    finally:
+        kernel.DeleteProcThreadAttributeList(buf)
+
+
+@contextmanager
+def _watch_job(job, deadline, cancel_path):
+    """Interrupt even a blocked read, without ever acting on an external PID."""
+    stopped = threading.Event()
+    errors = []
+
+    def watch():
+        while not stopped.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                errors.append(TimeoutError("Session deadline reached"))
+            elif cancel_path is not None and cancel_path.is_file():
+                errors.append(InterruptedError("Session cancelled"))
+            if errors:
+                if not kernel.TerminateJobObject(HANDLE(job), 1):
+                    errors.append(ct.WinError(ct.get_last_error()))
+                return
+            stopped.wait(min(0.1, remaining))
+
+    thread = threading.Thread(target=watch, name="llama-job-watch", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join()
+        if errors:
+            raise errors[-1]
+
+
+@contextmanager
+def _owned(exe, args, output, deadline=None, cancel_path=None):
+    job = _check(kernel.CreateJobObjectW(None, None))
+    proc = None
+    try:
+        limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _check(kernel.SetInformationJobObject(HANDLE(job), 9, ct.byref(limits), ct.sizeof(limits)))
+        proc = _spawn(exe, args, output, job)
+        if deadline is None:
+            yield proc
+        else:
+            with _watch_job(job, deadline, cancel_path):
+                yield proc
+    finally:
+        _winapi.CloseHandle(job)
+        if proc:
+            try:
+                if _winapi.WaitForSingleObject(proc.handle, 5000) == _winapi.WAIT_TIMEOUT:
+                    raise RuntimeError("Owned llama-server did not exit within 5 seconds.")
+            finally:
+                _winapi.CloseHandle(proc.handle)
+
+
+def devices(exe: Path) -> str:
+    _windows()
+    with tempfile.TemporaryFile() as f:
+        with _owned(_server(exe), ["--list-devices"], f) as proc:
+            if _winapi.WaitForSingleObject(proc.handle, 30000) == _winapi.WAIT_TIMEOUT:
+                raise TimeoutError("llama-server --list-devices timed out.")
+            code = _winapi.GetExitCodeProcess(proc.handle)
+            if code:
+                raise RuntimeError(f"llama-server --list-devices failed ({code:#x}).")
+        f.seek(0)
+        return f.read(65536).decode("utf-8", errors="replace").strip()
+
+
+def _listens(pid: int, port: int) -> bool:
+    # GetExtendedTcpTable with TCP_TABLE_OWNER_PID_LISTENER (IPv4 only).
+    size = DWORD(4096)
+    for _ in range(_TCP_TABLE_RETRIES):
+        buf = ct.create_string_buffer(size.value)
+        status = tcp_table(buf, ct.byref(size), False, socket.AF_INET, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if status == 122:  # ERROR_INSUFFICIENT_BUFFER
+            continue
+        if status:
+            raise ct.WinError(status)
+        for i in range(struct.unpack_from("<I", buf)[0]):
+            _, address, raw_port, _, _, owner = struct.unpack_from(
+                "<6I", buf, ct.sizeof(DWORD) + i * struct.calcsize("<6I")
+            )
+            if socket.ntohs(raw_port & 65535) == port and address in (0x0100007F, 0):
+                if owner != pid or not address:
+                    raise RuntimeError("The local port is not exclusive to this llama-server.")
+                return True
+        return False
+    raise RuntimeError("Could not verify the owner of the listening port.")
+
+
+def _ready(port: int, timeout: float) -> bool:
+    with closing(http.client.HTTPConnection(LOOPBACK, port, timeout=timeout)) as conn:
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            if response.status != 200:
+                return False
+            body = json.loads(response.read(4096))
+            return isinstance(body, dict) and body.get("status") == "ok"
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+
+
+@contextmanager
+def launch(exe: Path, args: list[str], log: Path, deadline: float, *, cancel_path: Path | None = None):
+    _windows()
+    exe = _server(exe)
+    if any(a.partition("=")[0] in {"--host", "--port", "--listen", "--"} for a in args):
+        raise RuntimeError("This runner owns --host and --port.")
+    if time.monotonic() >= deadline:
+        raise TimeoutError("No time left to start llama-server.")
+    if cancel_path is not None and cancel_path.is_file():
+        raise InterruptedError("Session cancelled")
+    with socket.socket() as sock:
+        sock.bind((LOOPBACK, 0))
+        port = sock.getsockname()[1]
+    argv = [*args, "--host", LOOPBACK, "--port", str(port)]
+    with log.open("xb") as f, _owned(exe, argv, f, deadline, cancel_path) as proc:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if _winapi.WaitForSingleObject(proc.handle, 0) == _winapi.WAIT_OBJECT_0:
+                code = _winapi.GetExitCodeProcess(proc.handle)
+                raise RuntimeError(f"llama-server exited ({code:#x}). See {log}")
+            if (
+                _listens(proc.pid, port)
+                and _ready(port, min(1.0, remaining))
+                and _listens(proc.pid, port)
+                and time.monotonic() < deadline
+            ):
+                yield f"http://{LOOPBACK}:{port}"
+                return
+            time.sleep(min(0.2, remaining))
+        raise TimeoutError(f"llama-server did not become ready. See {log}")

@@ -31,6 +31,7 @@ COMMANDS: dict[str, tuple[str, tuple[str, ...], str]] = {
         ("conc-sweep",),
         "Sweep a closed multi-branch session's root and FINAL's choice over CONC",
     ),
+    "windows": ("hyperloom.windows.cli", (), "Check a native Windows llama.cpp installation and GGUF workload"),
     "quantize": ("hyperloom.agents.quantization.cli", (), "Quantize a model with AMD Quark"),
 }
 

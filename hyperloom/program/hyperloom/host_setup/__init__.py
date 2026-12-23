@@ -15,5 +15,5 @@ def parse_host_args(parser: argparse.ArgumentParser, argv: list[str] | None) -> 
     """Allow discovery on native Windows, but never start Linux host operations there."""
     args = parser.parse_args(argv)
     if sys.platform == "win32":
-        parser.error("execution requires a Linux host; only command help is available on native Windows")
+        parser.error("execution requires a Linux host; try `hyperloom windows --help` for the native path")
     return args
