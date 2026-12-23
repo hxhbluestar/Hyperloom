@@ -39,7 +39,7 @@ below the staged InferenceX.
 A caller measuring a server outside a round as a fixed round does builds each pass with :func:`client_argv` under
 :func:`fixed_client_env`, the discarded :func:`warmup_pass` before the measured one, and reads a figure of the measured
 pass's saved result under :func:`result_key`. :func:`read_prompts` is the prompts
-a fixed round's dataset client sends from a ``DATASET_PATH`` file, read as that client reads them.
+a fixed round reads. :func:`summarize_load` aggregates :class:`LoadRequestOutput` records for a measured wall time.
 :func:`find_profile_export` finds an AgentX round's per-request aiperf export, which :func:`parse_profile_export` reads
 as one :class:`RequestRecord` per request.
 
@@ -61,7 +61,9 @@ from inference_suite.compose import runner_owned
 from inference_suite.contracts.base_launch import LaunchQuery
 from inference_suite.framework_probe import FrameworkProbeError, native_executable, native_help
 from inference_suite.parser_check import HelpOption, help_options
+from inference_suite.load.dataset_client import RequestOutput as LoadRequestOutput
 from inference_suite.load.dataset_client import read_prompts
+from inference_suite.load.dataset_client import summarize as summarize_load
 from inference_suite.golden_lookup import GoldenLookupError, candidate_golden
 from inference_suite.load.fixed import (
     ClientPass,
@@ -148,7 +150,9 @@ __all__ = [
     "parse_profile_export",
     "parse_inferencex_commit",
     "parse_user_file",
+    "LoadRequestOutput",
     "read_prompts",
+    "summarize_load",
     "resolve_base",
     "result_key",
     "run_round",

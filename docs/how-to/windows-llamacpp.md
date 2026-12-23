@@ -36,3 +36,30 @@ A successful `--save` records the executable and selected backend under
 `~/.hyperloom/windows/server.json`. Omit `--save` and supply `--server` on each command to
 avoid persisting that choice. Check the reported device and the planned server arguments.
 Checking the file header and memory limits cannot prove the model will load.
+
+## Preview and run a bounded search
+
+```powershell
+$work = @('--model', $model, '--conc', '1', '--isl', '128', '--osl', '16', '--trials', '1', '--max-hours', '0.10')
+py -3.12 -m hyperloom windows run @work --dry-run
+```
+
+Check the commands and device before starting. Only on an idle GPU reserved for this
+workload, remove `--dry-run` to allow inference. A session launches local servers on
+loopback and writes under `~/.hyperloom/windows/sessions`. Use a second PowerShell window
+with the same import path to inspect a session or request cancellation.
+
+```powershell
+py -3.12 -m hyperloom windows list --json
+$id = Read-Host 'Session ID'
+py -3.12 -m hyperloom windows inspect $id
+# To stop this session while it is running
+py -3.12 -m hyperloom windows cancel $id
+```
+
+The search varies batch size, microbatch size and Flash Attention. It requires full layer
+offload and checks the effective settings and exact synthetic output. Identical effective
+settings are skipped. Inspect `MB-reports/MB-report.json` for trial details. Only a completed
+session with a non-null `chosen` reports a confirmed improvement on this workload.
+Synthetic agreement cannot establish task quality. No Linux sandbox or model-editing agent
+is involved.
