@@ -80,7 +80,7 @@ def test_unknown_or_missing_subcommand_prints_usage(
 def test_help_lists_commands(calls: Calls, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--help"]) == 0
     listed = {line.split()[0] for line in capsys.readouterr().out.splitlines() if line.startswith("  ")}
-    assert listed == set("setup check run final-only review inspect enablement conc-sweep quantize".split())
+    assert listed == set("setup check run final-only review inspect enablement conc-sweep quantize windows".split())
 
 
 SESSION = "hyperloom.cli.session"

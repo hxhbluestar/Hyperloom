@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Hyperloom contributors
+# SPDX-License-Identifier: MIT
+
+name: Windows CLI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cli:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install CLI test dependencies
+        run: python -m pip install pytest pytest-asyncio PyYAML packaging psutil jsonschema httpx cryptography
+      - name: Test native Windows command discovery and local fixtures
+        run: >-
+          python -m pytest -q hyperloom/program/hyperloom/cli/tests/test_main.py
+          hyperloom/program/hyperloom/windows/tests
