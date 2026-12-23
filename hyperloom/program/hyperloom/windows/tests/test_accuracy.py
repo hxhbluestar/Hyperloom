@@ -36,6 +36,20 @@ BASE = plan.preset("2048:512:auto")
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_timestamped_hip_and_incomplete_vulkan(self):
+        hip = LOG.replace("CPU_Mapped", "CPU").replace("25/25", "49/49")
+        hip += "load_tensors: ROCm_Host model buffer size = 12.00 MiB\n"
+        hip = "\n".join("0.02.384.653 I " + line for line in hip.splitlines())
+        result = evidence.loaded(hip, SETTINGS, BASE)
+        self.assertEqual(result["model_buffers"], ["cpu", "rocm0", "rocm_host"])
+        self.assertEqual(result["layers"], ["49", "49"])
+        vulkan = {**SETTINGS, "device": {"id": "Vulkan0", "gpu": "8065S"}}
+        aborted = hip.split("llama_context:")[0].replace("ROCm0", "Vulkan0")
+        with self.assertRaisesRegex(RuntimeError, "KV"):
+            evidence.loaded(aborted, vulkan, BASE)
+        with self.assertRaisesRegex(RuntimeError, "offload"):
+            evidence.loaded(hip.replace("49/49", "8/49").replace("ROCm0", "Vulkan0"), vulkan, BASE)
+
     def test_resolve_auto_and_clamp(self):
         auto = evidence.loaded(LOG, SETTINGS, BASE)
         self.assertEqual(auto["flash_attn"], "on")

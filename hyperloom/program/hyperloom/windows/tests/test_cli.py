@@ -25,8 +25,18 @@ def test_operator_settings_round_trip(tmp_path, monkeypatch, capsys):
     server.write_bytes(b"fixture")
     model = tmp_path / "model.gguf"
     model.write_bytes(b"GGUF")
+    monkeypatch.setattr(plan.gguf, "inspect_files", lambda paths: {"architecture": "fixture"})
     monkeypatch.setattr(plan, "CONFIG", tmp_path / "server.json")
-    monkeypatch.setattr(host, "probe", lambda: {"model_family": "495", "available_bytes": 8 * 1024**3})
+    monkeypatch.setattr(
+        host,
+        "probe",
+        lambda: {
+            "model_family": "495",
+            "available_bytes": 8 << 30,
+            "total_bytes": 64 << 30,
+            "commit_available_bytes": 6 << 30,
+        },
+    )
     monkeypatch.setattr(host, "find_server", lambda path: server if path == str(server) else pytest.fail(path))
     monkeypatch.setattr(host, "devices", lambda exe: "ROCm0: AMD Radeon 8065S gfx1151\nVulkan0: AMD Radeon 8065S")
     assert main(["windows", "setup", "--server", str(server), "--backend", "hip", "--save", "--json"]) == 0

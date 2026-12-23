@@ -12,7 +12,7 @@ import shutil
 from tempfile import NamedTemporaryFile
 
 from inference_suite.frameworks import Framework, framework_facts
-from hyperloom.windows import host
+from hyperloom.windows import gguf, host
 
 AUTO = "auto"
 HIP = "hip"
@@ -124,9 +124,9 @@ def local_model(value):
     p = Path(value).expanduser()
     if str(p).startswith(("//", "\\\\")) or p.suffix.lower() != LLAMA.model_file:
         raise ValueError("Specify one local .gguf file")
-    p = p.resolve(strict=True)
-    if str(p).startswith("\\\\") or not p.is_file() or re.search(r"-\d{5}-of-\d{5}\.gguf$", p.name, re.I):
-        raise ValueError("Only single-file, local GGUF models are supported")
+    if host.remote_drive(p.absolute()):
+        raise ValueError("Specify a local GGUF file")
+    p = gguf.parts(p)[0]
     with p.open("rb") as fp:
         if fp.read(len(b"GGUF")) != b"GGUF":
             raise ValueError("Invalid GGUF header")
@@ -144,6 +144,16 @@ def preset(value):
 
 
 def fingerprint(path):
+    first = Path(path)
+    if first.suffix.lower() == ".gguf":
+        files = gguf.parts(first)
+        if len(files) > 1:
+            stats = [_stat(item) for item in files]
+            return {"size": sum(part["size"] for part in stats), "parts": stats}
+    return _stat(first)
+
+
+def _stat(path):
     st = Path(path).stat()
     return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
@@ -183,10 +193,14 @@ def build(model, *, server=None, **options):
     work = Workload(**options)
     presets = _workload(work)
     p = local_model(model)
+    fp = fingerprint(p)
+    metadata = gguf.inspect_files(gguf.parts(p))
+    if fp != fingerprint(p):
+        raise ValueError("GGUF files changed during inspection")
     result = setup(server, work.backend)
     if not result["ready"]:
         raise ValueError(result["reason"])
-    fp = fingerprint(p)
+    host.check_memory(result["platform"])
     free = result["platform"]["available_bytes"]
     # VGM can reserve separate physical pages. This is deliberately conservative.
     if free is None or free <= _RESERVED_MEMORY:
@@ -196,10 +210,15 @@ def build(model, *, server=None, **options):
     vram = re.search(r"([\d.]+) MiB free", result["device"]["name"])
     if vram and fp["size"] > float(vram[1]) * _MIB:
         raise ValueError("Weights alone exceed the reported free GPU memory")
+    # Vulkan may report device-local and shared heaps together. This runner
+    # has no hybrid offload or child working-set cap, so be conservative.
+    if result["device"]["backend"] == "vulkan" and fp["size"] > free - _RESERVED_MEMORY:
+        raise ValueError("Vulkan full offload exceeds the conservative host memory budget. Try HIP or a smaller GGUF.")
     # The same physical pages can appear in two counters. Never add the pools.
     result.update(
         model=str(p),
         model_stat=fp,
+        gguf=metadata,
         server_stat=fingerprint(result["server"]),
         sessions=str(DATA),
         conc=work.conc,
@@ -249,6 +268,8 @@ def flags(plan, preset):
         plan["kv_type"],
         "--fit",
         "off",
+        "--verbosity",
+        "4",
         "--no-context-shift",
         "--no-webui",
         "--no-cache-prompt",

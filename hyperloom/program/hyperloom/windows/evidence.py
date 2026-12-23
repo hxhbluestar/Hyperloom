@@ -22,7 +22,10 @@ def _check_device(text, device, kv_type):
     if any(not re.search(r"\b" + re.escape(device["gpu"]) + r"\b", label, re.I) for _, label in selected):
         raise RuntimeError("Loaded GPU model does not match the detected GPU")
     # A fully offloaded llama.cpp model can retain CPU-mapped token embeddings.
-    if _buffers(text, "model") - {"cpu_mapped", "cpu"} != wanted:
+    allowed_host = {"cpu_mapped", "cpu"}
+    if device["id"].lower().startswith(("rocm", "hip")):
+        allowed_host.update({"rocm_host", "hip_host"})
+    if _buffers(text, "model") - allowed_host != wanted:
         raise RuntimeError("Model buffers do not match the selected GPU")
     if _buffers(text, "KV") != wanted:
         raise RuntimeError("KV buffers do not match the selected GPU")
@@ -72,9 +75,17 @@ def _context(text, plan, recipe):
 
 def loaded(text, plan, recipe):
     """Return only resolved runtime settings so two equivalent recipes compare equal."""
+    # b13642 prepends a clock and severity even when logging to a file.
+    text = re.sub(r"(?m)^[ \t]*\d+\.\d{2}\.\d{3}\.\d{3} [DIWE] +", "", text)
     layers = re.findall(r"^\s*load_tensors:\s+offloaded\s+(\d+)/(\d+)\s+layers to GPU", text, re.I | re.M)
     if len(set(layers)) != 1 or int(layers[0][0]) <= 0 or layers[0][0] != layers[0][1]:
         raise RuntimeError("Full GPU layer offload not confirmed")
     device = plan["device"]["id"]
     _check_device(text, plan["device"], plan["kv_type"])
-    return {**_context(text, plan, recipe), "device": device, "layers": list(layers[0]), "kv_type": plan["kv_type"]}
+    return {
+        "model_buffers": sorted(_buffers(text, "model")),
+        **_context(text, plan, recipe),
+        "device": device,
+        "layers": list(layers[0]),
+        "kv_type": plan["kv_type"],
+    }

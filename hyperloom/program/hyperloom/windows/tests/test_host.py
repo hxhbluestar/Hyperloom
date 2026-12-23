@@ -100,6 +100,19 @@ class HostTests(unittest.TestCase):
                     raise ValueError("cancel")
             self.assertFalse(host._listens(pid, port))
 
+    def test_stop_owned_job_on_memory_pressure(self):
+        good = {"total_bytes": 16 << 30, "available_bytes": 8 << 30, "commit_available_bytes": 4 << 30}
+        for low in ("available_bytes", "commit_available_bytes"):
+            self.log = self.log.with_name(low + ".log")
+            with (
+                self.subTest(low=low),
+                patch.object(host, "_server", return_value=self.exe),
+                patch.object(host, "memory_status", side_effect=[good, {**good, low: 0}]),
+                self.assertRaisesRegex(RuntimeError, "Low Windows memory"),
+                self.fixture("import time; time.sleep(15)", 3),
+            ):
+                self.fail("memory pressure must stop loading")
+
     def test_timeout_and_early_exit(self):
         with patch.object(host, "_server", return_value=self.exe):
             with self.assertRaises(TimeoutError), self.fixture(seconds=-1):
