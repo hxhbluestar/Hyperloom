@@ -96,12 +96,15 @@ class Rules(unittest.TestCase):
             model = Path(tmp) / "model.gguf"
             model.write_bytes(b"GGUF")
             setup = dict(
-                platform=dict(available_bytes=9000000000),
-                device=dict(id="ROCm0", gpu="8065S", name="AMD Radeon 8065S Graphics"),
+                platform=dict(available_bytes=9000000000, total_bytes=64 << 30, commit_available_bytes=6 << 30),
+                device=dict(id="ROCm0", gpu="8065S", name="AMD Radeon 8065S Graphics", backend="hip"),
                 ready=True,
                 server=sys.executable,
             )
-            with patch.object(plan, "setup", return_value=setup):
+            with (
+                patch.object(plan, "setup", return_value=setup),
+                patch.object(plan.gguf, "inspect_files", return_value={}),
+            ):
                 settings = plan.build(model, trials=1)
             with (
                 patch.object(engine.host, "launch", side_effect=fake),

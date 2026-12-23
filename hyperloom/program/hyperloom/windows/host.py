@@ -60,7 +60,9 @@ if os.name == "nt":
         # STARTUPINFOEXW
         _fields_ = [
             ("cb", DWORD),
-            ("reserved", HANDLE * 3),
+            ("reserved", HANDLE),
+            ("desktop", HANDLE),
+            ("title", HANDLE),
             ("window", DWORD * 7),
             ("flags", DWORD),
             ("show", WORD),
@@ -92,6 +94,29 @@ def _adapter(path: str) -> dict[str, str] | None:
         return None
 
 
+_GIB = 1 << 30
+
+
+def memory_status():
+    # MEMORYSTATUSEX has two DWORDs followed by seven DWORDLONGs. The
+    # available page file field reports remaining commit, not free disk.
+    memory = (ct.c_uint64 * 8)(64)
+    _check(kernel.GlobalMemoryStatusEx(ct.byref(memory)))
+    return {"total_bytes": memory[1], "available_bytes": memory[2], "commit_available_bytes": memory[4]}
+
+
+def check_memory(memory):
+    # On a UMA system the free device heaps may overlap host memory.
+    keys = ("total_bytes", "available_bytes", "commit_available_bytes")
+    if not isinstance(memory, dict) or any(type(memory.get(k)) is not int or memory[k] < 0 for k in keys):
+        raise RuntimeError("Invalid Windows memory counters")
+    if not memory["total_bytes"] or memory["available_bytes"] > memory["total_bytes"]:
+        raise RuntimeError("Inconsistent Windows memory counters")
+    floor = min(3 * _GIB, memory["total_bytes"] // 16)
+    if memory["available_bytes"] < floor or memory["commit_available_bytes"] < _GIB:
+        raise RuntimeError("Low Windows memory: insufficient available physical memory or commit headroom")
+
+
 def probe() -> dict:
     _windows()
     cpu = ""
@@ -112,17 +137,21 @@ def probe() -> dict:
                     gpus.append(gpu)
     except OSError:
         pass
-    memory = (ct.c_uint64 * 8)(64)  # MEMORYSTATUSEX: length + load, then seven DWORDLONGs
-    valid = kernel.GlobalMemoryStatusEx(ct.byref(memory))
+    memory = memory_status()
     family = re.search(r"\bMAX\s*\+\s*(?:PRO\s*)?(395|495)\b", cpu, re.I)
     return {
         "cpu": cpu,
         "gpus": gpus,
         "model_family": family[1] if family else UNKNOWN,
-        "available_bytes": memory[2] if valid else None,
-        "total_bytes": memory[1] if valid else None,
+        **memory,
         "os": platform.platform(),
     }
+
+
+def remote_drive(path: Path) -> bool:
+    if path.drive.startswith("\\\\"):
+        return True
+    return os.name == "nt" and kernel.GetDriveTypeW(path.anchor) == _DRIVE_REMOTE
 
 
 def _server(path: Path) -> Path:
@@ -134,7 +163,7 @@ def _server(path: Path) -> Path:
             path.name.lower() != "llama-server.exe"
             or path.drive.startswith("\\\\")
             or not path.is_file()
-            or kernel.GetDriveTypeW(path.anchor) == _DRIVE_REMOTE
+            or remote_drive(path)
         ):
             raise RuntimeError("Expected a local llama-server.exe.")
         with path.open("rb") as stream:
@@ -260,6 +289,11 @@ def _watch_job(job, deadline, cancel_path):
                 errors.append(TimeoutError("Session deadline reached"))
             elif cancel_path is not None and cancel_path.is_file():
                 errors.append(InterruptedError("Session cancelled"))
+            else:
+                try:
+                    check_memory(memory_status())
+                except (OSError, RuntimeError) as exc:
+                    errors.append(exc)
             if errors:
                 if not kernel.TerminateJobObject(HANDLE(job), 1):
                     errors.append(ct.WinError(ct.get_last_error()))
@@ -284,6 +318,8 @@ def _owned(exe, args, output, deadline=None, cancel_path=None):
     try:
         limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         _check(kernel.SetInformationJobObject(HANDLE(job), 9, ct.byref(limits), ct.sizeof(limits)))
+        if deadline is not None:
+            check_memory(memory_status())
         proc = _spawn(exe, args, output, job)
         if deadline is None:
             yield proc
@@ -294,8 +330,8 @@ def _owned(exe, args, output, deadline=None, cancel_path=None):
         _winapi.CloseHandle(job)
         if proc:
             try:
-                if _winapi.WaitForSingleObject(proc.handle, 5000) == _winapi.WAIT_TIMEOUT:
-                    raise RuntimeError("Owned llama-server did not exit within 5 seconds.")
+                if _winapi.WaitForSingleObject(proc.handle, 45000) == _winapi.WAIT_TIMEOUT:
+                    raise RuntimeError("Owned llama-server did not exit within 45 seconds.")
             finally:
                 _winapi.CloseHandle(proc.handle)
 
