@@ -1,16 +1,24 @@
 # SPDX-FileCopyrightText: 2026 Hyperloom contributors
 # SPDX-License-Identifier: MIT
 
-"""Probe a local Windows server and check the planned workload."""
+"""Run and inspect local, single-GPU Windows llama.cpp sessions."""
 
 import argparse
+import datetime as dt
 import json
+from pathlib import Path
 import sys
 
-from hyperloom.windows import plan
+from hyperloom.windows import engine, host, plan
 
 
 SETUP = "setup"
+CHECK = "check"
+RUN = "run"
+INSPECT = "inspect"
+REVIEW = "review"
+CANCEL = "cancel"
+STORE_TRUE = "store_true"
 
 
 def argparser():
@@ -20,16 +28,28 @@ def argparser():
     commands = root.add_subparsers(dest="command", required=True)
     for name, desc in (
         (SETUP, "Check hardware and the local llama-server; no download or secrets"),
-        ("check", "Validate a GGUF and plan a synthetic workload"),
+        (CHECK, "Validate a GGUF and plan a synthetic workload"),
+        (RUN, "Measure and optimize local parameters, or preview with --dry-run"),
+        (INSPECT, "Read a running or completed session"),
+        (REVIEW, "Read the recorded result without modifying a session"),
+        (CANCEL, "Request cancellation of an active local session"),
+        ("list", "List Windows sessions"),
     ):
         p = commands.add_parser(name, help=desc)
-        p.add_argument("--json", action="store_true", help="Output one compact JSON object")
-        p.add_argument("--server", help="Trusted Windows llama-server.exe path")
-        p.add_argument("--backend", choices=("auto", "hip", "vulkan"), default="auto")
+        p.add_argument("--json", action=STORE_TRUE, help="Output one compact JSON object")
+        if name in (INSPECT, REVIEW, CANCEL):
+            p.add_argument("session_dir", help="Session ID or directory from this installation")
+        if name in (SETUP, CHECK, RUN):
+            p.add_argument("--server", help="Trusted Windows llama-server.exe path")
+            p.add_argument("--backend", choices=("auto", "hip", "vulkan"), default="auto")
         if name == SETUP:
-            p.add_argument("--save", action="store_true", help="Remember the verified local server and backend")
-        if name == "check":
-            p.add_argument("model")
+            p.add_argument("--save", action=STORE_TRUE, help="Remember the verified local server and backend")
+        if name in (CHECK, RUN):
+            if name == CHECK:
+                p.add_argument("model")
+            else:
+                p.add_argument("--model", required=True)
+                p.add_argument("--dry-run", action=STORE_TRUE)
             p.add_argument("--conc", type=int, default=1, help="Simultaneous requests, 1 to 4")
             p.add_argument("--isl", type=int, default=512, help="Exact input token count")
             p.add_argument("--osl", type=int, default=128, help="Exact output token count, >= 2")
@@ -42,6 +62,40 @@ def argparser():
     return root
 
 
+def _live(state):
+    if "status" in state or state.get("phase", "").startswith("CLOSE/"):
+        return state
+    if state.get("phase") == "QUEUED" and not state.get("pid"):
+        queued = dt.datetime.fromisoformat(state["updated"])
+        if (dt.datetime.now(dt.timezone.utc) - queued).total_seconds() < 60:
+            return state
+    status = host.owner_state(state.get("pid"), state.get("created_at_100ns"))
+    if status == "running":
+        return state
+    if status == "unknown":
+        return {**state, "status": "unverified", "error": "Cannot verify this worker's identity"}
+    return {**state, "status": "interrupted", "error": "Worker exited without completing the report"}
+
+
+def sessions():
+    return [
+        _live(engine.read(p))
+        for p in sorted(plan.DATA.glob("MB-*/status.json"), reverse=True)[:30]
+        if p.parent.resolve().parent == plan.DATA.resolve()
+    ]
+
+
+def existing(sid, cancel=False):
+    folder = engine.locate(Path(sid).name)
+    if sid != folder.name and Path(sid).resolve() != folder:
+        raise ValueError("Session outside this installation")
+    result = _live(engine.inspect(folder))
+    if cancel and "status" not in result:
+        (folder / "cancel.request").touch()
+        return {"cancel_requested": folder.name}
+    return result
+
+
 def execute(cmd, args):
     if cmd == SETUP:
         save = args.pop("save", False)
@@ -49,7 +103,17 @@ def execute(cmd, args):
         if save and info["ready"]:
             plan.save(info)
         return info
-    return plan.build(**args)
+    if cmd == "list":
+        return {"sessions": sessions()}
+    if cmd in (INSPECT, REVIEW, CANCEL):
+        return existing(args["session_dir"], cmd == CANCEL)
+    dry = args.pop("dry_run", False)
+    schedule = plan.build(**args)
+    if cmd == CHECK or dry:
+        return schedule
+    path = engine.reserve()
+    print(f"Session: {path}", file=sys.stderr, flush=True)
+    return engine.run(schedule, path)
 
 
 def main(argv: list[str] | None = None) -> int:

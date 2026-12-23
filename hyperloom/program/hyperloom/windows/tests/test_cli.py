@@ -9,7 +9,7 @@ import types
 import pytest
 
 from hyperloom.cli.main import main
-from hyperloom.windows import cli, host, plan
+from hyperloom.windows import cli, engine, host, plan
 
 
 def test_windows_help(capsys):
@@ -37,6 +37,12 @@ def test_operator_settings_round_trip(tmp_path, monkeypatch, capsys):
     argv = result["commands"][0]
     assert argv[argv.index("--parallel") + 1] == "2"
     assert argv[argv.index("--model") + 1] == str(model)
+    monkeypatch.setattr(engine, "DATA", tmp_path / "sessions")
+    monkeypatch.setattr(plan, "DATA", tmp_path / "sessions")
+    assert main(["windows", "run", "--model", str(model), "--conc", "2", "--dry-run", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["commands"] == result["commands"]
+    assert main(["windows", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"sessions": []}
     assert not (tmp_path / "sessions").exists()
 
 
