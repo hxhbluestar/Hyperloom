@@ -21,9 +21,14 @@ def spec():
 
 
 def matches(entry):
-    # CodeBuddy can persist the transport it inferred from command and args.
+    """Identify this installation independently of the client's on/off switch."""
+    if not isinstance(entry, dict):
+        return False
+    candidate = entry.copy()
+    if not isinstance(candidate.pop("disabled", False), bool):
+        return False
     expected = spec()
-    return entry == expected or entry == {**expected, "type": "stdio"}
+    return candidate == expected or candidate == {**expected, "type": "stdio"}
 
 
 def unique(items):

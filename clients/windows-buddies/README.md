@@ -65,6 +65,8 @@ For one client, append `-Client WorkBuddy` or `-Client CodeBuddy` to both comman
 .\Connect-Buddies.ps1
 ```
 
+Reinstalling preserves the client's on/off setting. Enable the server in the client before verification. You can uninstall a matching entry in either state. If the command, arguments or environment differ, the installer leaves the entry untouched.
+
 1. In WorkBuddy, enable `hyperloom-windows` under installed skills. In custom connectors, review the Python executable and `start.py mcp` path, approve the initial connection and verify all six tools. Reopen the client if the list has not refreshed.
 2. In CodeBuddy Code, run `codebuddy mcp get hyperloom-windows` and look for `Connected`. In the IDE, inspect MCP settings. See the [CLI guide](https://www.codebuddy.cn/docs/cli/mcp) and [IDE guide](https://www.codebuddy.cn/docs/ide/User-guide/MCP).
 3. Run the check below. Optionally select `--client workbuddy` or `--client codebuddy`, use `--model $model` to preview a plan, or pass `--session SESSION_ID` to inspect a report. This starts a separate local MCP process to verify the skill, tool catalog, device and session list. It does not run inference or confirm client approval.

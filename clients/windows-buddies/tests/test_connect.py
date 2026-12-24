@@ -102,6 +102,48 @@ class Registration(unittest.TestCase):
             self.assertEqual(len(backups), 2)
             self.assertIn(b'\xef\xbb\xbf{"existing":"mock-private-data"}\r\n', [p.read_bytes() for p in backups])
 
+    def test_client_toggle_preserves_choice_and_allows_owned_removal(self):
+        other = {"unrelated": {"command": "keep-me"}}
+        for disabled in (True, False):
+            self.update()
+            for client in connect.CLIENTS:
+                config, _ = self.targets(client)
+                entry = {**connect.spec(), "disabled": disabled}
+                if client == "workbuddy":
+                    entry["type"] = "stdio"
+                config.write_text(json.dumps({"mcpServers": {**other, connect.KEY: entry}}), encoding="utf-8")
+            before = self.snapshot()
+            self.update()
+            self.update(remove=True, preview=True)
+            self.assertEqual(self.snapshot(), before)
+            for client in connect.CLIENTS:
+                if disabled:
+                    with patch("subprocess.run") as run, self.assertRaisesRegex(ValueError, "disabled"):
+                        verify_buddies.check(self.home, client)
+                    run.assert_not_called()
+                else:
+                    self.assertEqual(verify_buddies.installed(self.home, client)[1:], connect.spec()["args"])
+            self.update(remove=True)
+            for client in connect.CLIENTS:
+                config, skill = self.targets(client)
+                self.assertEqual(json.loads(config.read_bytes()), {"mcpServers": other})
+                self.assertFalse(skill.exists())
+
+    def test_toggle_does_not_grant_ownership_of_a_different_entry(self):
+        self.update()
+        config, _ = self.targets("codebuddy")
+        for changes in (
+            {"disabled": 0}, {"disabled": 1}, {"disabled": "false"}, {"disabled": None},
+            {"disabled": True, "env": {"EXTRA": "1"}}, {"disabled": False, "args": []},
+            {"disabled": True, "command": "different.exe"}, {"disabled": False, "type": "http"},
+        ):
+            config.write_text(json.dumps({"mcpServers": {connect.KEY: connect.spec() | changes}}), encoding="utf-8")
+            before = self.snapshot()
+            for remove in (True, False):
+                with self.assertRaisesRegex(ValueError, "Different"):
+                    self.update(remove=remove)
+            self.assertEqual(self.snapshot(), before)
+
     def test_rollback_second_client_on_both_install_and_removal(self):
         self.fixtures()
         original = connect._replace_config

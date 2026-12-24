@@ -21,6 +21,8 @@ def installed(home, client):
     # Never run another configuration's command, arguments or environment.
     if not matches(entry):
         raise ValueError("Unexpected MCP entry. Check the Python version and installation path.")
+    if entry.get("disabled", False):
+        raise ValueError(f"{KEY} is disabled in {client}. Enable it in the client before verification.")
     return [entry["command"], *entry["args"]]
 
 
